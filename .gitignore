@@ -1,6 +1,7 @@
 # Rust / Tauri build artifacts
 src-tauri/target/
 src-tauri/gen/
+release/
 
 # Node / temporary files
 node_modules/

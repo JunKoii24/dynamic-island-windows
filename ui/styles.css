@@ -4393,5 +4393,27 @@ body.desktop-app .island-stage {
   position: fixed;
   top: 0;
   left: 50%;
-  transform: translate3d(-50%, 0, 0);
+  transform: translate3d(-50%, 0, 0) scale(var(--island-scale, 1));
+  transform-origin: top center;
+  transition: transform 220ms var(--ease-apple-spring);
+}
+
+/* Nusa-style Slim Bar Pill (compact idle handle) */
+.slim-panel {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.slim-bar-handle {
+  width: 112px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.5);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.16);
+}
+
+.slim-panel:hover .slim-bar-handle {
+  background: rgba(255, 255, 255, 0.78);
 }

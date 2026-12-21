@@ -8,6 +8,14 @@
   const { invoke } = tauri.core;
   const { listen } = tauri.event;
 
+  // Restore saved scale (75% .. 130%)
+  try {
+    const saved = parseFloat(localStorage.getItem('islandScale') || '1');
+    if (Number.isFinite(saved) && saved >= 0.7 && saved <= 1.35) {
+      document.documentElement.style.setProperty('--island-scale', String(saved));
+    }
+  } catch (_) {}
+
   // 1. Live hit-rect sync so the transparent overlay passes clicks through outside the Island
   const { islandHit, splitHit } = api.getHitTargets();
   let lastSig = '';
@@ -15,17 +23,17 @@
     const rects = [];
     if (islandHit && islandHit.style.pointerEvents !== 'none') {
       const r = islandHit.getBoundingClientRect();
-      if (r.width > 4 && r.height > 4) {
-        rects.push({ x: r.left - 4, y: r.top - 4, w: r.width + 8, h: r.height + 8 });
+      if (r.width > 4 && r.height > 2) {
+        rects.push({ x: r.left - 6, y: Math.max(0, r.top - 6), w: r.width + 12, h: r.height + 12 });
       }
     }
     if (splitHit && splitHit.style.pointerEvents !== 'none') {
       const r = splitHit.getBoundingClientRect();
       if (r.width > 8 && r.height > 8) {
-        rects.push({ x: r.left - 4, y: r.top - 4, w: r.width + 8, h: r.height + 8 });
+        rects.push({ x: r.left - 4, y: Math.max(0, r.top - 4), w: r.width + 8, h: r.height + 8 });
       }
     }
-    const peek = Boolean(api.state.fullscreen && !api.state.gameMode);
+    const peek = Boolean((api.state.fullscreen || api.state.slimBar) && !api.state.gameMode);
     const gm = Boolean(api.state.gameMode);
     const sig = JSON.stringify([rects, peek, gm]);
     if (sig === lastSig) return;
@@ -36,16 +44,24 @@
       gameMode: gm,
     }).catch(() => {});
   }
-  setInterval(syncHitRects, 60);
+  setInterval(syncHitRects, 55);
   syncHitRects();
 
   // 2. Wire System Tray menu events
   listen('island://tray', ({ payload }) => {
     const action = payload && payload.action;
     if (!action) return;
+    if (action.startsWith('scale-')) {
+      const pct = parseInt(action.replace('scale-', ''), 10);
+      if (Number.isFinite(pct)) api.setScale(pct / 100);
+      return;
+    }
     switch (action) {
       case 'toggle-form':
         api.toggleFormFactor();
+        break;
+      case 'toggle-slim':
+        api.toggleSlimBar();
         break;
       case 'toggle-hover':
         api.toggleHoverExpand();
@@ -80,6 +96,12 @@
   listen('island://kbd-light', ({ payload }) => {
     if (payload) api.setRealKbdLight(payload.level);
   });
+  listen('island://brightness', ({ payload }) => {
+    if (payload) api.setRealBrightness(payload.level);
+  });
+  listen('island://bluetooth', ({ payload }) => {
+    if (payload) api.setRealBluetooth(payload);
+  });
   listen('island://capslock', ({ payload }) => {
     if (payload) api.triggerCapsLockHud(Boolean(payload.on));
   });
@@ -107,8 +129,19 @@
   listen('island://media', ({ payload }) => {
     if (payload) api.setRealMedia(payload);
   });
+  listen('island://screenshot', ({ payload }) => {
+    if (payload) api.triggerRealScreenshot(payload);
+  });
+  listen('island://record-state', ({ payload }) => {
+    if (payload) api.setRealRecordState(payload);
+  });
 
-  // 4. Forward mouse wheel volume & music controls back to Windows
+  // 4. Native Tauri v2 Drag & Drop events into Shelf
+  listen('island://drag-enter', () => api.setDragActive(true));
+  listen('island://drag-leave', () => api.setDragActive(false));
+  listen('island://drag-drop', ({ payload }) => api.pushRealShelfFiles(payload));
+
+  // 5. Forward mouse wheel volume & music controls back to Windows
   document.addEventListener(
     'click',
     (e) => {
@@ -132,7 +165,7 @@
     { passive: true }
   );
 
-  // 5. Live weather for Idle Pill (Open-Meteo, zero API key, 15-min refresh, silent offline fallback)
+  // 6. Live weather for Idle Pill (Open-Meteo, zero API key, 15-min refresh, silent offline fallback)
   const WMO_VI = {
     0: 'Quang đãng',
     1: 'Ít mây',
@@ -159,21 +192,15 @@
             lon = loc.longitude;
           }
         }
-      } catch (_) {
-        // Fallback coordinates (Hanoi)
-      }
+      } catch (_) {}
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&timezone=auto`;
       const res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
       const cur = data && data.current;
       if (!cur || typeof cur.temperature_2m !== 'number') return;
-      const temp = Math.round(cur.temperature_2m);
-      const label = WMO_VI[cur.weather_code] || 'Thời tiết';
-      api.setWeather(temp, label);
-    } catch (_) {
-      // Keep default mock if offline
-    }
+      api.setWeather(Math.round(cur.temperature_2m), WMO_VI[cur.weather_code] || 'Thời tiết');
+    } catch (_) {}
   }
   refreshWeather();
   setInterval(refreshWeather, 15 * 60 * 1000);

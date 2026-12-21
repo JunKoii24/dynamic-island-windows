@@ -81,6 +81,8 @@
     hoverExpand: false,
     fullscreen: false,
     gameMode: false,
+    slimBar: false,
+    slimHover: false,
     fsPeek: false,
     hovered: false,
     pressed: false,
@@ -415,7 +417,7 @@
     const baseTopY = isNotch ? 0 : 12;
     const baseEar = isNotch ? 18 : 0;
     const baseH = isNotch ? 34 : 36;
-    const hidden = state.gameMode || (state.fullscreen && !state.fsPeek && !state.dragActive && !state.alert);
+    const hidden = state.gameMode;
     const hideY = hidden ? -64 : 0;
 
     let key = 'idle';
@@ -635,6 +637,35 @@
 
     const topR = isNotch ? 0 : Math.min(botR, h * 0.5);
     const scale = state.pressed ? 0.97 : state.hovered && !state.expanded && !state.alert ? 1.03 : 1.0;
+
+    // Nusa-style Slim Bar collapse (used for manual Slim Bar H and Fullscreen)
+    const wantSlim = (state.slimBar || state.fullscreen)
+      && !state.slimHover
+      && !state.fsPeek
+      && !state.expanded
+      && !state.alert
+      && !state.dragActive
+      && !state.gameMode;
+    if (wantSlim) {
+      return {
+        key: 'slim',
+        w: 136,
+        h: 6,
+        botR: 3,
+        topR: 3,
+        topY: 6,
+        earSize: 0,
+        mainX: 0,
+        splitOffset: -19,
+        splitSize: 0,
+        scale: state.hovered ? 1.06 : 1.0,
+        hideY: 0,
+        split: null,
+        scrim: false,
+        rimMode: 'normal',
+        preset: SPRING_PRESETS.collapse,
+      };
+    }
 
     // Optical horizontal centering when Split Satellite detaches
     const splitGap = 11;
@@ -1056,6 +1087,11 @@
     el.className = 'panel';
 
     switch (target.key) {
+      case 'slim':
+        el.classList.add('slim-panel');
+        el.innerHTML = `<span class="slim-bar-handle" aria-hidden="true"></span>`;
+        break;
+
       case 'idle': {
         const wInfo = state.weather || { temp: 29, label: 'Quang đãng' };
         el.classList.add('idle-panel');
@@ -1203,7 +1239,15 @@
           `<div class="alert-progress-track"><div class="alert-progress-bar" data-ref="alert-bar"></div></div>`;
         break;
 
-      case 'alert:sys:airpods':
+      case 'alert:sys:airpods': {
+        const devName = (state.alert && state.alert.deviceName) ? String(state.alert.deviceName) : 'AirPods Pro';
+        const isConn = !(state.alert && state.alert.connected === false);
+        const batVal = state.alert && typeof state.alert.battery === 'number' ? state.alert.battery : null;
+        const rightHtml = !isConn
+          ? `<span class="bat-pct red">Đã ngắt</span>`
+          : batVal !== null
+            ? `<span class="bat-pct ${batVal <= 20 ? 'red' : 'green'}">${batVal}%</span><span class="bat-ring-wrap">${animatedRingSvg(batVal / 100, batVal <= 20 ? '#FF453A' : '#30D158', 'airpods-ring-draw')}</span>`
+            : `<span class="bat-pct green">Đã kết nối</span>`;
         el.classList.add('compact-row');
         el.style.padding = '0 14px';
         el.innerHTML =
@@ -1214,15 +1258,14 @@
           `<path d="M7 5a3.5 3.5 0 0 0-3.5 3.5v3a3 3 0 0 0 2.5 2.95V19a1.4 1.4 0 0 0 2.8 0v-6.2a1.4 1.4 0 0 0-2.8 0v.6a.9.9 0 0 1-.5-.8v-4a1.5 1.5 0 0 1 3 0h2A3.5 3.5 0 0 0 7 5Zm10 0a3.5 3.5 0 0 0-3.5 3.5h2a1.5 1.5 0 0 1 3 0v4a.9.9 0 0 1-.5.8v-.6a1.4 1.4 0 0 0-2.8 0V19a1.4 1.4 0 0 0 2.8 0v-4.55A3 3 0 0 0 20.5 11.5v-3A3.5 3.5 0 0 0 17 5Z"/>` +
           `</svg>` +
           `</div>` +
-          `<span class="compact-label">AirPods Pro</span>` +
+          `<span class="compact-label" style="max-width:128px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(devName)}</span>` +
           `</div>` +
-          `<div class="compact-right">` +
-          `<span class="bat-pct green">84%</span>` +
-          `<span class="bat-ring-wrap">${animatedRingSvg(0.84, '#30D158', 'airpods-ring-draw')}</span>` +
-          `</div>`;
+          `<div class="compact-right">${rightHtml}</div>`;
         break;
+      }
 
-      case 'alert:sys:battery':
+      case 'alert:sys:battery': {
+        const bp = Number.isFinite(state.battery) ? Math.max(0, Math.min(100, Math.round(state.battery))) : 15;
         el.classList.add('compact-row');
         el.style.padding = '0 14px';
         el.innerHTML =
@@ -1233,10 +1276,11 @@
           `<span class="compact-label">Pin yếu</span>` +
           `</div>` +
           `<div class="compact-right">` +
-          `<span class="bat-pct red">15%</span>` +
-          `<span class="bat-ring-wrap">${animatedRingSvg(0.15, '#FF453A', 'bat-ring-draw')}</span>` +
+          `<span class="bat-pct red">${bp}%</span>` +
+          `<span class="bat-ring-wrap">${animatedRingSvg(bp / 100, '#FF453A', 'bat-ring-draw')}</span>` +
           `</div>`;
         break;
+      }
 
       case 'alert:faceid':
         el.classList.add('faceid-panel');
@@ -3814,8 +3858,15 @@
   });
 
   let hoverOpenTimer = null;
+  let slimHideTimer = null;
   islandHit.addEventListener('pointerenter', () => {
     state.hovered = true;
+    clearTimeout(slimHideTimer);
+    if ((state.slimBar || state.fullscreen) && !state.slimHover && !state.gameMode) {
+      state.slimHover = true;
+      applyLayoutAndRender(SPRING_PRESETS.peek);
+      return;
+    }
     if (state.alert) pauseAlertTimer();
     const t = computeTarget();
     springs.set({ scale: t.scale }, SPRING_PRESETS.peek);
@@ -3840,6 +3891,15 @@
     const to = e.relatedTarget;
     if (to && (to === splitHit || to === fsPeekStrip || splitHit.contains(to))) {
       return;
+    }
+    if ((state.slimBar || state.fullscreen) && state.slimHover && !state.expanded) {
+      clearTimeout(slimHideTimer);
+      slimHideTimer = setTimeout(() => {
+        if (!state.hovered && (state.slimBar || state.fullscreen) && state.slimHover && !state.expanded) {
+          state.slimHover = false;
+          applyLayoutAndRender(SPRING_PRESETS.collapse);
+        }
+      }, 220);
     }
     if (state.fullscreen && state.fsPeek && !state.expanded) {
       clearTimeout(fsHideTimer);
@@ -4157,6 +4217,12 @@
     } else if (e.key.toLowerCase() === 't') openTimerAction();
     else if (e.key.toLowerCase() === 'f') {
       setOverlayMode(state.fullscreen ? 'none' : 'fullscreen');
+    } else if (e.key.toLowerCase() === 'h' && !e.ctrlKey && !e.metaKey) {
+      state.slimBar = !state.slimBar;
+      state.slimHover = false;
+      if (state.slimBar) state.expanded = false;
+      sfx.pop();
+      applyLayoutAndRender(SPRING_PRESETS.collapse);
     } else if (e.key.toLowerCase() === 'j') {
       setOverlayMode(state.gameMode ? 'none' : 'game');
     } else if (e.key.toLowerCase() === 'n') {
@@ -4241,17 +4307,158 @@
       showOrUpdateHud({ type: 'network' }, 2200);
     },
     setRealMedia(payload) {
-      if (!payload || !payload.active) return;
-      const track = TRACKS[state.music.trackIndex];
+      if (!payload) return;
+      if (!payload.active) {
+        if (state.music.active) {
+          state.music.active = false;
+          state.music.playing = false;
+          updateStatusIndicators();
+          applyLayoutAndRender(SPRING_PRESETS.collapse);
+        }
+        return;
+      }
+      state.music.trackIndex = 0;
+      const track = TRACKS[0];
+      if (!state.music._demoArt) state.music._demoArt = track.art;
       if (payload.title) track.title = payload.title;
-      if (payload.artist) track.artist = payload.artist;
+      track.artist = payload.artist || 'Đang phát trên Windows';
+      if (payload.track_changed) {
+        track.art = payload.thumbnail || state.music._demoArt;
+      }
+      if (typeof payload.duration === 'number' && payload.duration > 0) {
+        track.duration = payload.duration;
+      }
+      if (typeof payload.position === 'number') {
+        state.music.elapsed = Math.min(track.duration || payload.position, Math.max(0, payload.position));
+      }
       state.music.active = true;
       state.music.playing = Boolean(payload.playing);
       touchActivity('music');
       updateStatusIndicators();
       if (currentPanelKey === 'exp:music') updateMusicDOM();
       else if (currentPanelKey === 'cmp:music') updateCompactMusicDOM();
-      else applyLayoutAndRender(SPRING_PRESETS.morph);
+      else if (payload.track_changed || !currentPanelKey.includes('music')) applyLayoutAndRender(SPRING_PRESETS.morph);
+    },
+    setRealBrightness(level) {
+      const pct = Math.max(0, Math.min(100, Number(level) || 0));
+      state.brightness = pct / 100;
+      showOrUpdateHud({ type: 'brightness' }, 1800);
+    },
+    setRealBluetooth(payload) {
+      if (!payload || !payload.name) return;
+      if (payload.connected) sfx.connect();
+      else sfx.decline();
+      showAlert({
+        type: 'sys',
+        variant: 'airpods',
+        deviceName: payload.name,
+        connected: Boolean(payload.connected),
+        battery: typeof payload.battery === 'number' ? payload.battery : null,
+      }, 3000);
+    },
+    pushRealShelfFiles(files) {
+      if (!Array.isArray(files) || !files.length) return;
+      files.forEach((f) => {
+        if (!f || !f.name) return;
+        const isImg = f.mime && f.mime.startsWith('image/');
+        state.shelf.files.unshift({
+          id: `real-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: f.name,
+          size: Number(f.size) || 0,
+          type: f.mime || 'application/octet-stream',
+          ext: (f.ext || '').toUpperCase() || 'FILE',
+          kind: isImg ? 'image' : (f.mime && f.mime.startsWith('video/') ? 'video' : 'file'),
+          dataUrl: f.data_url || '',
+          blobUrl: '',
+          path: f.path || '',
+        });
+      });
+      sfx.drop();
+      state.dragActive = false;
+      state.activeTab = 'shelf';
+      state.expanded = true;
+      updateStatusIndicators();
+      if (currentPanelKey === 'exp:shelf') updateShelfDOM();
+      else applyLayoutAndRender(SPRING_PRESETS.expand);
+    },
+    setDragActive(active) {
+      if (state.gameMode) return;
+      const next = Boolean(active);
+      if (state.dragActive === next) return;
+      state.dragActive = next;
+      applyLayoutAndRender(next ? SPRING_PRESETS.expand : SPRING_PRESETS.collapse);
+    },
+    triggerRealScreenshot(payload) {
+      if (state.gameMode) return;
+      sfx.shutter();
+      const name = (payload && payload.name) || 'Screenshot.png';
+      if (payload && payload.file) {
+        const f = payload.file;
+        state.shelf.files.unshift({
+          id: `shot-${Date.now()}`,
+          name: f.name,
+          size: Number(f.size) || 0,
+          type: f.mime || 'image/png',
+          ext: (f.ext || 'png').toUpperCase(),
+          kind: 'image',
+          dataUrl: f.data_url || '',
+          blobUrl: '',
+          path: f.path || '',
+        });
+      }
+      state.lastCaptureType = 'screenshot';
+      state.lastScreenshotName = name;
+      state.lastScreenshotUrl = (payload && payload.file && payload.file.data_url) || '';
+      updateStatusIndicators();
+      if (!prefersReducedMotion()) sweepStartTime = performance.now();
+      showAlert({ type: 'screenshot' }, 3000);
+      springs.impulse({ w: 860 });
+    },
+    setRealRecordState(payload) {
+      if (!payload || state.gameMode) return;
+      if (payload.active) {
+        state.record.active = true;
+        state.record.paused = false;
+        state.record.seconds = 0;
+        touchActivity('record');
+        updateStatusIndicators();
+        applyLayoutAndRender(SPRING_PRESETS.morph);
+      } else {
+        state.record.active = false;
+        state.record.paused = false;
+        if (payload.file) {
+          const f = payload.file;
+          state.shelf.files.unshift({
+            id: `rec-${Date.now()}`,
+            name: f.name,
+            size: Number(f.size) || 0,
+            type: f.mime || 'video/mp4',
+            ext: (f.ext || 'mp4').toUpperCase(),
+            kind: 'video',
+            dataUrl: '',
+            blobUrl: '',
+            path: f.path || '',
+          });
+        }
+        state.lastCaptureType = 'record';
+        state.lastScreenshotName = payload.name || 'Recording.mp4';
+        updateStatusIndicators();
+        showAlert({ type: 'screenshot' }, 3000);
+        springs.impulse({ w: 820 });
+      }
+    },
+    toggleSlimBar() {
+      state.slimBar = !state.slimBar;
+      state.slimHover = false;
+      if (state.slimBar) state.expanded = false;
+      sfx.pop();
+      applyLayoutAndRender(SPRING_PRESETS.collapse);
+    },
+    setScale(factor) {
+      const s = Math.max(0.7, Math.min(1.35, Number(factor) || 1));
+      document.documentElement.style.setProperty('--island-scale', String(s));
+      try { localStorage.setItem('islandScale', String(s)); } catch (_) {}
+      sfx.tick();
     },
     toggleFormFactor() {
       state.formFactor = state.formFactor === 'pill' ? 'notch' : 'pill';

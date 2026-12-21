@@ -1,17 +1,22 @@
-use crate::SharedHitState;
+use crate::{build_shelf_file, encode_base64, SharedHitState, ShelfFilePayload};
 use serde::Serialize;
+use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, WebviewWindow};
 use windows::core::Interface;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::DataReader;
 use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -21,20 +26,22 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, IsClipboardFormatAvailable};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, VK_CAPITAL, VK_NUMLOCK,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, VK_CAPITAL, VK_LBUTTON, VK_NUMLOCK,
+    VK_SNAPSHOT,
 };
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
-};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
 
 #[derive(Debug, Clone, Serialize)]
 struct PowerPayload {
@@ -46,6 +53,11 @@ struct PowerPayload {
 struct VolumePayload {
     level: u8,
     muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BrightnessPayload {
+    level: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,16 +81,40 @@ struct KbdLightPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct BluetoothPayload {
+    connected: bool,
+    name: String,
+    battery: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct OverlayStatePayload {
     mode: String, // "none" | "fullscreen" | "game"
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize)]
 struct MediaPayload {
     active: bool,
     playing: bool,
     title: String,
     artist: String,
+    position: u32,
+    duration: u32,
+    thumbnail: Option<String>,
+    track_changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ScreenshotPayload {
+    name: String,
+    file: Option<ShelfFilePayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RecordStatePayload {
+    active: bool,
+    name: String,
+    file: Option<ShelfFilePayload>,
 }
 
 pub fn apply_overlay_styles(raw_hwnd: isize) {
@@ -249,7 +285,6 @@ fn read_input_lang() -> Option<String> {
         }
         let hkl = GetKeyboardLayout(tid);
         let lang_id = (hkl.0 as usize) & 0xFFFF;
-        // 0x042A = Vietnamese (vi-VN)
         if lang_id == 0x042A {
             Some("VIE".to_string())
         } else {
@@ -258,65 +293,202 @@ fn read_input_lang() -> Option<String> {
     }
 }
 
-fn read_fullscreen_state() -> String {
+// Strict fullscreen check: never hides when closing apps to desktop / shell!
+fn read_fullscreen_state(self_hwnd: isize) -> String {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return "game".to_string();
             }
-            if state == QUNS_BUSY {
-                return "fullscreen".to_string();
-            }
+        }
+
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg.0 as isize == self_hwnd {
+            return "none".to_string();
+        }
+
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut buf);
+        if len <= 0 {
+            return "none".to_string();
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        let is_shell = matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "ForegroundStaging"
+                | "MultitaskingViewFrame"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "XamlExplorerHostIslandWindow"
+        );
+        if is_shell {
+            return "none".to_string();
+        }
+
+        let mut wr = RECT::default();
+        if GetWindowRect(fg, &mut wr).is_err() {
+            return "none".to_string();
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return "none".to_string();
+        }
+        let mr = mi.rcMonitor;
+        let covers_monitor = wr.left <= mr.left + 2
+            && wr.top <= mr.top + 2
+            && wr.right >= mr.right - 2
+            && wr.bottom >= mr.bottom - 2;
+
+        if covers_monitor {
+            "fullscreen".to_string()
+        } else {
+            "none".to_string()
         }
     }
-    "none".to_string()
+}
+
+fn read_thumbnail_data_url(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<String> {
+    let thumb_ref = props.Thumbnail().ok()?;
+    let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 650_000 {
+        return None;
+    }
+    let content_type = stream
+        .ContentType()
+        .ok()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "image/png".to_string());
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()? as usize;
+    if loaded == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; loaded];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(format!("data:{};base64,{}", content_type, encode_base64(&buf)))
 }
 
 fn read_smtc_media(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
-) -> Option<MediaPayload> {
-    let session = manager.GetCurrentSession().ok()?;
-    let info = session.GetPlaybackInfo().ok()?;
-    let status = info.PlaybackStatus().ok()?;
-    let playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-    let title = props.Title().ok()?.to_string();
-    let artist = props.Artist().ok()?.to_string();
+    last_track_key: &mut String,
+    cached_thumb: &mut Option<String>,
+) -> MediaPayload {
+    let Some(session) = manager.GetCurrentSession().ok() else {
+        *last_track_key = String::new();
+        *cached_thumb = None;
+        return MediaPayload {
+            active: false,
+            playing: false,
+            title: String::new(),
+            artist: String::new(),
+            position: 0,
+            duration: 0,
+            thumbnail: None,
+            track_changed: false,
+        };
+    };
+
+    let playing = session
+        .GetPlaybackInfo()
+        .ok()
+        .and_then(|i| i.PlaybackStatus().ok())
+        .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+        .unwrap_or(false);
+
+    let props = match session.TryGetMediaPropertiesAsync().ok().and_then(|o| o.get().ok()) {
+        Some(p) => p,
+        None => {
+            return MediaPayload {
+                active: false,
+                playing: false,
+                title: String::new(),
+                artist: String::new(),
+                position: 0,
+                duration: 0,
+                thumbnail: None,
+                track_changed: false,
+            };
+        }
+    };
+
+    let title = props.Title().ok().map(|s| s.to_string()).unwrap_or_default();
+    let artist = props.Artist().ok().map(|s| s.to_string()).unwrap_or_default();
     if title.is_empty() && artist.is_empty() {
-        return None;
+        *last_track_key = String::new();
+        *cached_thumb = None;
+        return MediaPayload {
+            active: false,
+            playing: false,
+            title,
+            artist,
+            position: 0,
+            duration: 0,
+            thumbnail: None,
+            track_changed: false,
+        };
     }
-    Some(MediaPayload {
+
+    let (position, duration) = session
+        .GetTimelineProperties()
+        .ok()
+        .map(|tl| {
+            let start = tl.StartTime().ok().map(|t| t.Duration).unwrap_or(0);
+            let end = tl.EndTime().ok().map(|t| t.Duration).unwrap_or(0);
+            let pos = tl.Position().ok().map(|t| t.Duration).unwrap_or(0);
+            let dur_s = ((end - start).max(0) / 10_000_000) as u32;
+            let pos_s = ((pos - start).max(0) / 10_000_000) as u32;
+            (pos_s.min(dur_s.max(pos_s)), dur_s)
+        })
+        .unwrap_or((0, 0));
+
+    let key = format!("{}||{}", title, artist);
+    let track_changed = key != *last_track_key;
+    if track_changed {
+        *last_track_key = key;
+        *cached_thumb = read_thumbnail_data_url(&props);
+    }
+
+    MediaPayload {
         active: true,
         playing,
         title,
         artist,
-    })
+        position,
+        duration,
+        thumbnail: if track_changed {
+            cached_thumb.clone()
+        } else {
+            None
+        },
+        track_changed,
+    }
 }
 
-fn spawn_kbd_backlight_watcher(app: AppHandle) {
-    // Listens to root\WMI -> HID_EVENT20 (verified on Lecoo Bellator N176B:
-    // bytes[0]=0x01, bytes[1]=0x05, bytes[2]=level 0..3, no Admin required).
-    // Safely no-ops on laptops without HID_EVENT20.
-    let ps_script = r#"
-try {
-  $scope = New-Object System.Management.ManagementScope('\\.\root\WMI')
-  $query = New-Object System.Management.EventQuery('SELECT * FROM HID_EVENT20')
-  $w = New-Object System.Management.ManagementEventWatcher($scope, $query)
-  $w.EventArrived.Add({
-    param($s, $e)
-    $b = $e.NewEvent['EventDetail']
-    if ($b -is [byte[]] -and $b.Length -ge 3 -and $b[0] -eq 1 -and $b[1] -eq 5) {
-      [Console]::Out.WriteLine("KBL:$($b[2])")
-      [Console]::Out.Flush()
+// Single hidden PowerShell+C# helper process:
+//  1) C# ManagementEventWatcher for HID_EVENT20 (keyboard backlight 0..3, zero Admin)
+//  2) C# ManagementEventWatcher for WmiMonitorBrightnessEvent (real brightness 0..100)
+//  3) Bluetooth connected device + real battery % poll (DEVPKEY_Bluetooth_Battery)
+fn spawn_unified_sensor_helper(app: AppHandle) {
+    let script_path = std::env::temp_dir().join("dynamic_island_sensor.ps1");
+    if fs::write(&script_path, include_str!("sensor.ps1")).is_err() {
+        return;
     }
-  }) | Out-Null
-  $w.Start()
-  while ($null -ne [Console]::In.ReadLine()) {}
-  $w.Stop()
-  $w.Dispose()
-} catch { }
-"#;
 
+    let parent_pid = std::process::id().to_string();
     thread::spawn(move || {
         let mut child = match Command::new("powershell.exe")
             .args([
@@ -324,10 +496,11 @@ try {
                 "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-Command",
-                ps_script,
+                "-File",
+                &script_path.to_string_lossy(),
+                &parent_pid,
             ])
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
@@ -337,12 +510,11 @@ try {
             Err(_) => return,
         };
 
-        // Keep stdin open for lifetime of the watcher thread
-        let _stdin = child.stdin.take();
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(val) = line.trim().strip_prefix("KBL:") {
+                let t = line.trim();
+                if let Some(val) = t.strip_prefix("KBL:") {
                     if let Ok(level) = val.parse::<u8>() {
                         let _ = app.emit(
                             "island://kbd-light",
@@ -351,10 +523,206 @@ try {
                             },
                         );
                     }
+                } else if let Some(val) = t.strip_prefix("BRI:") {
+                    if let Ok(level) = val.parse::<u8>() {
+                        let _ = app.emit(
+                            "island://brightness",
+                            BrightnessPayload {
+                                level: level.min(100),
+                            },
+                        );
+                    }
+                } else if let Some(val) = t.strip_prefix("BT:") {
+                    let parts: Vec<&str> = val.splitn(3, '|').collect();
+                    if parts.len() == 3 {
+                        let connected = parts[0] == "1";
+                        let name = parts[1].to_string();
+                        let battery = parts[2].parse::<i16>().ok().and_then(|v| {
+                            if (0..=100).contains(&v) {
+                                Some(v as u8)
+                            } else {
+                                None
+                            }
+                        });
+                        let _ = app.emit(
+                            "island://bluetooth",
+                            BluetoothPayload {
+                                connected,
+                                name,
+                                battery,
+                            },
+                        );
+                    }
                 }
             }
         }
         let _ = child.wait();
+    });
+}
+
+fn find_capture_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut shot_dirs = Vec::new();
+    let mut rec_dirs = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = Path::new(&profile);
+        for d in [
+            p.join("Pictures").join("Screenshots"),
+            p.join("OneDrive").join("Pictures").join("Screenshots"),
+        ] {
+            if d.is_dir() {
+                shot_dirs.push(d);
+            }
+        }
+        for d in [
+            p.join("Videos").join("Screen Recordings"),
+            p.join("Videos").join("Captures"),
+            p.join("OneDrive").join("Videos").join("Screen Recordings"),
+        ] {
+            if d.is_dir() {
+                rec_dirs.push(d);
+            }
+        }
+    }
+    (shot_dirs, rec_dirs)
+}
+
+fn list_dir_files(dirs: &[PathBuf], exts: &[&str]) -> HashMap<String, (u64, SystemTime)> {
+    let mut map = HashMap::new();
+    for dir in dirs {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if !exts.contains(&ext.as_str()) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    map.insert(path.to_string_lossy().to_string(), (meta.len(), mtime));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn spawn_capture_watcher(app: AppHandle) {
+    thread::spawn(move || {
+        let (shot_dirs, rec_dirs) = find_capture_dirs();
+        let shot_exts = ["png", "jpg", "jpeg", "bmp"];
+        let rec_exts = ["mp4", "mkv", "webm"];
+
+        let mut known_shots = list_dir_files(&shot_dirs, &shot_exts);
+        let mut known_recs = list_dir_files(&rec_dirs, &rec_exts);
+        let mut active_rec: Option<(String, u64, u8)> = None; // (path, last_size, idle_ticks)
+        let mut last_clip_seq = unsafe { GetClipboardSequenceNumber() };
+        let mut last_shot_emit = SystemTime::UNIX_EPOCH;
+        let mut last_prtsc = false;
+
+        loop {
+            // 1. Real PrintScreen key / Clipboard image capture (Win+Shift+S, PrtSc)
+            let prtsc_down = unsafe { (GetAsyncKeyState(VK_SNAPSHOT.0 as i32) & 0x8000u16 as i16) != 0 };
+            let clip_seq = unsafe { GetClipboardSequenceNumber() };
+            let has_clip_img = unsafe {
+                IsClipboardFormatAvailable(CF_DIB).is_ok()
+                    || IsClipboardFormatAvailable(CF_BITMAP).is_ok()
+            };
+
+            let mut emitted_shot_this_tick = false;
+
+            // Check new file in Pictures\Screenshots first (gives real filename & thumbnail)
+            let cur_shots = list_dir_files(&shot_dirs, &shot_exts);
+            for (path, (_size, _mtime)) in &cur_shots {
+                if !known_shots.contains_key(path) {
+                    let file = build_shelf_file(path, true);
+                    let name = Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Screenshot.png".to_string());
+                    let _ = app.emit("island://screenshot", ScreenshotPayload { name, file });
+                    last_shot_emit = SystemTime::now();
+                    emitted_shot_this_tick = true;
+                }
+            }
+            known_shots = cur_shots;
+
+            if !emitted_shot_this_tick
+                && ((clip_seq != last_clip_seq && has_clip_img) || (prtsc_down && !last_prtsc))
+            {
+                let since = SystemTime::now()
+                    .duration_since(last_shot_emit)
+                    .unwrap_or(Duration::from_secs(10));
+                if since >= Duration::from_millis(1200) {
+                    let _ = app.emit(
+                        "island://screenshot",
+                        ScreenshotPayload {
+                            name: "Screenshot (Clipboard).png".to_string(),
+                            file: None,
+                        },
+                    );
+                    last_shot_emit = SystemTime::now();
+                }
+            }
+            last_clip_seq = clip_seq;
+            last_prtsc = prtsc_down;
+
+            // 2. Real Screen Recording detection (Windows Snipping Tool / Game Bar)
+            let cur_recs = list_dir_files(&rec_dirs, &rec_exts);
+            if let Some((ref rpath, last_size, idle_ticks)) = active_rec.clone() {
+                if let Some(&(cur_size, _)) = cur_recs.get(rpath) {
+                    if cur_size > last_size {
+                        active_rec = Some((rpath.clone(), cur_size, 0));
+                    } else if idle_ticks >= 4 {
+                        let name = Path::new(rpath)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Recording.mp4".to_string());
+                        let file = build_shelf_file(rpath, false);
+                        let _ = app.emit(
+                            "island://record-state",
+                            RecordStatePayload {
+                                active: false,
+                                name,
+                                file,
+                            },
+                        );
+                        active_rec = None;
+                    } else {
+                        active_rec = Some((rpath.clone(), cur_size, idle_ticks + 1));
+                    }
+                } else {
+                    active_rec = None;
+                }
+            } else {
+                for (path, (size, _)) in &cur_recs {
+                    if !known_recs.contains_key(path) {
+                        let name = Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Recording.mp4".to_string());
+                        let _ = app.emit(
+                            "island://record-state",
+                            RecordStatePayload {
+                                active: true,
+                                name,
+                                file: None,
+                            },
+                        );
+                        active_rec = Some((path.clone(), *size, 0));
+                        break;
+                    }
+                }
+            }
+            known_recs = cur_recs;
+
+            thread::sleep(Duration::from_millis(650));
+        }
     });
 }
 
@@ -377,8 +745,10 @@ fn spawn_hit_test_loop(window: WebviewWindow, hit_state: SharedHitState) {
         }
 
         let scale = window.scale_factor().unwrap_or(1.0);
+        let win_w = (wr.right - wr.left) as f64 / scale;
         let lx = (pt.x - wr.left) as f64 / scale;
         let ly = (pt.y - wr.top) as f64 / scale;
+        let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) & 0x8000u16 as i16) != 0 };
 
         let should_ignore = if let Ok(mut guard) = hit_state.lock() {
             let inside = if guard.game_mode {
@@ -388,11 +758,17 @@ fn spawn_hit_test_loop(window: WebviewWindow, hit_state: SharedHitState) {
                     lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h
                 });
                 let in_peek = guard.fullscreen_peek_zone
-                    && lx >= 170.0
-                    && lx <= 510.0
+                    && lx >= win_w * 0.5 - 170.0
+                    && lx <= win_w * 0.5 + 170.0
                     && ly >= 0.0
-                    && ly <= 16.0;
-                in_rect || in_peek
+                    && ly <= 18.0;
+                // Wide top drop corridor while user drags a file/item with left mouse button held
+                let in_drag_zone = lbtn_down
+                    && lx >= win_w * 0.5 - 280.0
+                    && lx <= win_w * 0.5 + 280.0
+                    && ly >= 0.0
+                    && ly <= 110.0;
+                in_rect || in_peek || in_drag_zone
             };
             let ignore = !inside;
             if ignore != guard.ignoring {
@@ -412,8 +788,10 @@ fn spawn_hit_test_loop(window: WebviewWindow, hit_state: SharedHitState) {
 }
 
 pub fn start_watchers(app: AppHandle, window: WebviewWindow, hit_state: SharedHitState) {
+    let self_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
     spawn_hit_test_loop(window, hit_state);
-    spawn_kbd_backlight_watcher(app.clone());
+    spawn_unified_sensor_helper(app.clone());
+    spawn_capture_watcher(app.clone());
 
     // Fast sensor loop (Caps, Num, Volume, Language)
     let app_fast = app.clone();
@@ -462,11 +840,11 @@ pub fn start_watchers(app: AppHandle, window: WebviewWindow, hit_state: SharedHi
                 last_lang = Some(lang);
             }
 
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(90));
         }
     });
 
-    // Slow sensor loop (Power, Network, Fullscreen/Game, SMTC Media)
+    // Slow sensor loop (Power, Network, Fullscreen/Game, SMTC Media w/ thumbnail + timeline)
     thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -479,7 +857,9 @@ pub fn start_watchers(app: AppHandle, window: WebviewWindow, hit_state: SharedHi
         let mut last_low_bat_warned = false;
         let mut last_net: Option<String> = None;
         let mut last_overlay: Option<String> = None;
-        let mut last_media: Option<MediaPayload> = None;
+        let mut last_track_key = String::new();
+        let mut cached_thumb: Option<String> = None;
+        let mut last_media_sig = String::new();
 
         loop {
             if let Some(pwr) = read_power() {
@@ -505,25 +885,30 @@ pub fn start_watchers(app: AppHandle, window: WebviewWindow, hit_state: SharedHi
             }
             last_net = Some(net);
 
-            let ov = read_fullscreen_state();
+            let ov = read_fullscreen_state(self_hwnd);
             if let Some(ref prev) = last_overlay {
                 if *prev != ov {
-                    let _ = app.emit("island://overlay-state", OverlayStatePayload { mode: ov.clone() });
+                    let _ = app.emit(
+                        "island://overlay-state",
+                        OverlayStatePayload { mode: ov.clone() },
+                    );
                 }
             }
             last_overlay = Some(ov);
 
             if let Some(ref mgr) = smtc_manager {
-                let cur_media = read_smtc_media(mgr);
-                if cur_media != last_media {
-                    if let Some(ref m) = cur_media {
-                        let _ = app.emit("island://media", m.clone());
-                    }
-                    last_media = cur_media;
+                let m = read_smtc_media(mgr, &mut last_track_key, &mut cached_thumb);
+                let sig = format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    m.active, m.playing, m.title, m.artist, m.position, m.duration
+                );
+                if sig != last_media_sig {
+                    let _ = app.emit("island://media", m);
+                    last_media_sig = sig;
                 }
             }
 
-            thread::sleep(Duration::from_millis(900));
+            thread::sleep(Duration::from_millis(850));
         }
     });
 }
