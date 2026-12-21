@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-island-windows"
-version = "1.2.0"
+version = "1.2.1"
 description = "Apple-inspired Liquid-Ink Dynamic Island & Notch overlay for Windows"
 authors = ["JunKoii24"]
 edition = "2021"

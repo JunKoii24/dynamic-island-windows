@@ -511,8 +511,15 @@ fn spawn_unified_sensor_helper(app: AppHandle) {
         };
 
         if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::with_capacity(256);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&buf);
                 let t = line.trim();
                 if let Some(val) = t.strip_prefix("KBL:") {
                     if let Ok(level) = val.parse::<u8>() {
@@ -871,6 +878,7 @@ pub fn start_watchers(app: AppHandle, window: WebviewWindow, hit_state: SharedHi
         let mut last_charging: Option<bool> = None;
         let mut last_low_bat_warned = false;
         let mut last_net: Option<String> = None;
+        let mut net_off_streak: u8 = 0;
         let mut last_overlay: Option<String> = None;
         let mut last_track_key = String::new();
         let mut cached_thumb: Option<String> = None;
@@ -893,12 +901,22 @@ pub fn start_watchers(app: AppHandle, window: WebviewWindow, hit_state: SharedHi
             }
 
             let net = read_network_mode();
-            if let Some(ref prev) = last_net {
-                if *prev != net {
-                    let _ = app.emit("island://network", NetworkPayload { mode: net.clone() });
-                }
+            if net == "off" {
+                net_off_streak = net_off_streak.saturating_add(1);
+            } else {
+                net_off_streak = 0;
             }
-            last_net = Some(net);
+            // Debounce "off" for ~2.5s (3 ticks) so combo Wi-Fi/BT cards (e.g. Realtek 8852BE)
+            // toggling Bluetooth don't trigger false "Wi-Fi disconnected" HUD alerts.
+            let should_apply_net = net != "off" || net_off_streak >= 3;
+            if should_apply_net {
+                if let Some(ref prev) = last_net {
+                    if *prev != net {
+                        let _ = app.emit("island://network", NetworkPayload { mode: net.clone() });
+                    }
+                }
+                last_net = Some(net);
+            }
 
             let ov = read_fullscreen_state(self_hwnd);
             if let Some(ref prev) = last_overlay {

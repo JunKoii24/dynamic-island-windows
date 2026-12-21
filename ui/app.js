@@ -3869,9 +3869,25 @@
 
   let hoverOpenTimer = null;
   let slimHideTimer = null;
+  let autoCollapseTimer = null;
+  const HOVER_RETURN_MS = 1500;
+
+  function scheduleAutoCollapse() {
+    clearTimeout(autoCollapseTimer);
+    if (!state.expanded || state.dragActive || state.alert) return;
+    autoCollapseTimer = setTimeout(() => {
+      if (state.hovered || !state.expanded || state.dragActive || state.alert) return;
+      const activeEl = document.activeElement;
+      if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) return;
+      state.expanded = false;
+      applyLayoutAndRender(SPRING_PRESETS.collapse);
+    }, HOVER_RETURN_MS);
+  }
+
   islandHit.addEventListener('pointerenter', () => {
     state.hovered = true;
     clearTimeout(slimHideTimer);
+    clearTimeout(autoCollapseTimer);
     if ((state.slimBar || state.fullscreen) && !state.slimHover && !state.gameMode) {
       state.slimHover = true;
       applyLayoutAndRender(SPRING_PRESETS.peek);
@@ -3902,6 +3918,10 @@
     if (to && (to === splitHit || to === fsPeekStrip || splitHit.contains(to))) {
       return;
     }
+    if (state.expanded) {
+      scheduleAutoCollapse();
+      return;
+    }
     if ((state.slimBar || state.fullscreen) && state.slimHover && !state.expanded) {
       clearTimeout(slimHideTimer);
       slimHideTimer = setTimeout(() => {
@@ -3909,7 +3929,7 @@
           state.slimHover = false;
           applyLayoutAndRender(SPRING_PRESETS.collapse);
         }
-      }, 220);
+      }, HOVER_RETURN_MS);
     }
     if (state.fullscreen && state.fsPeek && !state.expanded) {
       clearTimeout(fsHideTimer);
@@ -3919,7 +3939,7 @@
           const t = computeTarget();
           springs.set({ scale: t.scale, hideY: t.hideY }, SPRING_PRESETS.peek);
         }
-      }, 140);
+      }, HOVER_RETURN_MS);
       return;
     }
     const t = computeTarget();
@@ -3928,6 +3948,8 @@
 
   splitHit.addEventListener('pointerenter', () => {
     clearTimeout(fsHideTimer);
+    clearTimeout(autoCollapseTimer);
+    clearTimeout(slimHideTimer);
   });
 
   splitHit.addEventListener('pointerleave', (e) => {
@@ -4308,7 +4330,7 @@
       if (state.kbdLevel > 0) sfx.tick();
       else sfx.decline();
       updateStatusIndicators();
-      showOrUpdateHud({ type: 'kbd-light' }, 1900);
+      showOrUpdateHud({ type: 'kbdlight' }, 1900);
     },
     setRealInputLang(lang) {
       state.inputLang = lang === 'VIE' ? 'VIE' : 'ENG';
@@ -4382,8 +4404,18 @@
     },
     setRealBluetooth(payload) {
       if (!payload || !payload.name) return;
-      if (payload.connected) sfx.connect();
-      else sfx.decline();
+      const isUpdateSame = Boolean(
+        state.alert &&
+        state.alert.type === 'sys' &&
+        state.alert.variant === 'airpods' &&
+        state.alert.deviceName === payload.name
+      );
+      if (!isUpdateSame) {
+        if (payload.connected) sfx.connect();
+        else sfx.decline();
+      }
+      // Force fresh render so newly arrived HFP battery % replaces "Đã kết nối"
+      currentPanelKey = null;
       showAlert({
         type: 'sys',
         variant: 'airpods',

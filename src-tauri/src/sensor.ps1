@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $cs = @'
 using System;
 using System.Management;
@@ -55,27 +56,68 @@ Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Management
 [Console]::Out.Flush()
 
 $parentPid = if ($args.Count -ge 1) { [int]$args[0] } else { 0 }
+$KEY_CONN = '{83DA6326-97A6-4088-9453-A1923F573B29} 15'
+$KEY_BAT  = '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2'
+$KEY_CID  = 'DEVPKEY_Device_ContainerId'
+
 $lastBt = @{}
 $firstRun = $true
 while ($true) {
     if ($parentPid -gt 0 -and -not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }
     try {
         $cur = @{}
-        $devs = Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue | Where-Object {
+        # 1. Gather all present Bluetooth + Hands-Free (System/MEDIA) devices in one fast pass
+        $btDevs = Get-PnpDevice -Class Bluetooth -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
             $_.InstanceId -match '^BTHENUM\\DEV_' -or $_.InstanceId -match '^BTHLE\\DEV_'
         }
-        foreach ($d in $devs) {
-            $conn = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName '{83DA6326-97A6-4088-9453-A1923F573B29} 15' -ErrorAction SilentlyContinue).Data
+
+        # Check which ones are currently connected
+        $connectedDevs = @()
+        foreach ($d in $btDevs) {
+            $conn = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName $KEY_CONN -ErrorAction SilentlyContinue).Data
             if ($conn -eq $true) {
-                $bat = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue).Data
-                $batStr = if ($null -ne $bat) { "$bat" } else { "-1" }
-                $cur[$d.InstanceId] = @{ Name = $d.FriendlyName; Bat = $batStr }
-                if (-not $firstRun -and -not $lastBt.ContainsKey($d.InstanceId)) {
-                    [Console]::Out.WriteLine("BT:1|$($d.FriendlyName)|$batStr")
+                $connectedDevs += $d
+            }
+        }
+
+        # 2. Only scan sibling HFP/BLE battery nodes (by ContainerId) when at least one BT device is connected
+        $cidBat = @{}
+        if ($connectedDevs.Count -gt 0) {
+            $siblings = Get-PnpDevice -Class Bluetooth,System,MEDIA -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+                $_.InstanceId -match 'BTHHFENUM|BTHLE\\DEV_|BTHENUM\\DEV_|BTHENUM\\\{0000111E'
+            }
+            foreach ($s in $siblings) {
+                $bVal = (Get-PnpDeviceProperty -InstanceId $s.InstanceId -KeyName $KEY_BAT -ErrorAction SilentlyContinue).Data
+                if ($null -ne $bVal -and [int]$bVal -ge 0 -and [int]$bVal -le 100) {
+                    $scid = (Get-PnpDeviceProperty -InstanceId $s.InstanceId -KeyName $KEY_CID -ErrorAction SilentlyContinue).Data
+                    if ($scid) { $cidBat["$scid"] = [int]$bVal }
+                }
+            }
+        }
+
+        foreach ($d in $connectedDevs) {
+            $bat = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName $KEY_BAT -ErrorAction SilentlyContinue).Data
+            if ($null -eq $bat) {
+                $dcid = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName $KEY_CID -ErrorAction SilentlyContinue).Data
+                if ($dcid -and $cidBat.ContainsKey("$dcid")) {
+                    $bat = $cidBat["$dcid"]
+                }
+            }
+            $batInt = if ($null -ne $bat -and [int]$bat -ge 0 -and [int]$bat -le 100) { [int]$bat } else { -1 }
+            $cur[$d.InstanceId] = @{ Name = $d.FriendlyName; Bat = $batInt }
+
+            if (-not $firstRun) {
+                if (-not $lastBt.ContainsKey($d.InstanceId)) {
+                    [Console]::Out.WriteLine("BT:1|$($d.FriendlyName)|$batInt")
+                    [Console]::Out.Flush()
+                } elseif ($lastBt[$d.InstanceId].Bat -eq -1 -and $batInt -ge 0) {
+                    # HFP battery often reports 1-4 seconds after initial connect: push live update!
+                    [Console]::Out.WriteLine("BT:1|$($d.FriendlyName)|$batInt")
                     [Console]::Out.Flush()
                 }
             }
         }
+
         if (-not $firstRun) {
             foreach ($id in @($lastBt.Keys)) {
                 if (-not $cur.ContainsKey($id)) {
@@ -87,6 +129,6 @@ while ($true) {
         $lastBt = $cur
         $firstRun = $false
     } catch {}
-    Start-Sleep -Milliseconds 2500
+    Start-Sleep -Milliseconds 2200
 }
 [IslandWmi]::Stop()
