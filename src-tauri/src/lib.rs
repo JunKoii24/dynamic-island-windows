@@ -174,7 +174,10 @@ fn position_top_center(window: &WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let hit_state: SharedHitState = Arc::new(Mutex::new(HitState::default()));
+    let hit_state: SharedHitState = Arc::new(Mutex::new(HitState {
+        ignoring: true,
+        ..Default::default()
+    }));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -213,6 +216,8 @@ pub fn run() {
         .setup(move |app| {
             let window = app.get_webview_window("main").expect("main window missing");
             position_top_center(&window);
+            // Start click-through immediately so nothing on desktop is ever blocked on launch
+            let _ = window.set_ignore_cursor_events(true);
 
             #[cfg(target_os = "windows")]
             {

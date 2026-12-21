@@ -213,6 +213,7 @@
   /* =========================================================================
      DOM Refs
      ========================================================================= */
+  const islandStage = document.getElementById('island-stage');
   const canvas = document.getElementById('island-canvas');
   const ctx = canvas.getContext('2d');
   const islandHit = document.getElementById('island-hit');
@@ -638,7 +639,7 @@
     const topR = isNotch ? 0 : Math.min(botR, h * 0.5);
     const scale = state.pressed ? 0.97 : state.hovered && !state.expanded && !state.alert ? 1.03 : 1.0;
 
-    // Nusa-style Slim Bar collapse (used for manual Slim Bar H and Fullscreen)
+    // Nusa-style Slim Bar collapse: flush at very top edge (y=0), pops out only on direct touch
     const wantSlim = (state.slimBar || state.fullscreen)
       && !state.slimHover
       && !state.fsPeek
@@ -649,16 +650,16 @@
     if (wantSlim) {
       return {
         key: 'slim',
-        w: 136,
-        h: 6,
-        botR: 3,
-        topR: 3,
-        topY: 6,
+        w: 120,
+        h: 4,
+        botR: 4,
+        topR: 0,
+        topY: 0,
         earSize: 0,
         mainX: 0,
         splitOffset: -19,
         splitSize: 0,
-        scale: state.hovered ? 1.06 : 1.0,
+        scale: 1.0,
         hideY: 0,
         split: null,
         scrim: false,
@@ -704,6 +705,8 @@
   /* =========================================================================
      Layer 1 + Layer 2 Synchronized Spring Render Loop
      ========================================================================= */
+  let lastLiveBounds = { main: null, sat: null };
+
   function renderFrame(v, anyActive) {
     const now = performance.now();
 
@@ -852,6 +855,11 @@
     splitHit.style.pointerEvents = v.hideY < -42 || satR < 10 ? 'none' : 'auto';
     splitHit.style.transform =
       `translate3d(${(satCX - 20).toFixed(2)}px, ${(satCY - 20).toFixed(2)}px, 0) scale(${splitBtnScale.toFixed(3)})`;
+
+    lastLiveBounds = {
+      main: v.hideY < -42 ? null : { x: sx, y: sy, w: sw, h: sh },
+      sat: v.hideY < -42 || satR < 10 ? null : { x: satCX - satR, y: satCY - satR, w: satR * 2, h: satR * 2 },
+    };
 
     return needsLoop;
   }
@@ -1326,13 +1334,14 @@
         break;
 
       case 'alert:volume': {
-        const pct = Math.round(state.music.volume * 100);
-        const isMuted = pct === 0;
+        const isMuted = Boolean(state.music.muted) || Math.round(state.music.volume * 100) === 0;
+        const pct = isMuted ? 0 : Math.round(state.music.volume * 100);
+        const effVol = isMuted ? 0 : state.music.volume;
         el.classList.add('hud-panel');
         el.innerHTML =
-          `<span class="hud-icon hud-icon-pop ${isMuted ? 'muted' : ''}" data-ref="vol-hud-icon">${volumeHudSvg(state.music.volume)}</span>` +
-          `<div class="hud-bar-track"><div class="hud-bar-fill ${isMuted ? 'muted' : ''}" data-ref="vol-hud-fill" style="transform:scaleX(${state.music.volume.toFixed(3)})"></div></div>` +
-          `<span class="hud-pct ${isMuted ? 'muted' : ''}" data-ref="vol-hud-pct">${pct}%</span>`;
+          `<span class="hud-icon hud-icon-pop ${isMuted ? 'muted' : ''}" data-ref="vol-hud-icon">${volumeHudSvg(effVol)}</span>` +
+          `<div class="hud-bar-track"><div class="hud-bar-fill ${isMuted ? 'muted' : ''}" data-ref="vol-hud-fill" style="transform:scaleX(${effVol.toFixed(3)})"></div></div>` +
+          `<span class="hud-pct ${isMuted ? 'muted' : ''}" data-ref="vol-hud-pct">${isMuted ? 'Tắt' : `${pct}%`}</span>`;
         break;
       }
 
@@ -1351,7 +1360,7 @@
 
       case 'alert:charge': {
         const on = state.charging;
-        const pct = on ? 86 : 85;
+        const pct = Number.isFinite(state.battery) ? Math.max(0, Math.min(100, Math.round(state.battery))) : (on ? 86 : 85);
         el.classList.add('hud-panel');
         el.innerHTML =
           `<div class="charge-pulse-wrap" data-ref="charge-wrap">` +
@@ -2121,27 +2130,28 @@
 
   function updateVolumeHudDOM() {
     if (!currentPanelEl || currentPanelKey !== 'alert:volume') return;
-    const pct = Math.round(state.music.volume * 100);
-    const isMuted = pct === 0;
+    const isMuted = Boolean(state.music.muted) || Math.round(state.music.volume * 100) === 0;
+    const pct = isMuted ? 0 : Math.round(state.music.volume * 100);
+    const effVol = isMuted ? 0 : state.music.volume;
     const icon = currentPanelEl.querySelector('[data-ref="vol-hud-icon"]');
     const fill = currentPanelEl.querySelector('[data-ref="vol-hud-fill"]');
     const pctEl = currentPanelEl.querySelector('[data-ref="vol-hud-pct"]');
     if (icon) {
       icon.classList.toggle('muted', isMuted);
-      const wantLevel = pct === 0 ? '0' : pct < 38 ? '1' : pct < 72 ? '2' : '3';
+      const wantLevel = isMuted ? '0' : pct < 38 ? '1' : pct < 72 ? '2' : '3';
       if (icon.dataset.lvl !== wantLevel) {
         icon.dataset.lvl = wantLevel;
-        icon.innerHTML = volumeHudSvg(state.music.volume);
+        icon.innerHTML = volumeHudSvg(effVol);
       }
       retriggerClass(icon, 'hud-icon-pop');
     }
     if (fill) {
       fill.classList.toggle('muted', isMuted);
-      fill.style.transform = `scaleX(${state.music.volume.toFixed(3)})`;
+      fill.style.transform = `scaleX(${effVol.toFixed(3)})`;
     }
     if (pctEl) {
       pctEl.classList.toggle('muted', isMuted);
-      pctEl.textContent = `${pct}%`;
+      pctEl.textContent = isMuted ? 'Tắt' : `${pct}%`;
     }
   }
 
@@ -2162,7 +2172,7 @@
   function updateChargeHudDOM() {
     if (!currentPanelEl || currentPanelKey !== 'alert:charge') return;
     const on = state.charging;
-    const pct = on ? 86 : 85;
+    const pct = Number.isFinite(state.battery) ? Math.max(0, Math.min(100, Math.round(state.battery))) : (on ? 86 : 85);
     const wrap = currentPanelEl.querySelector('[data-ref="charge-wrap"]');
     const icon = currentPanelEl.querySelector('.hud-icon');
     const bolt = currentPanelEl.querySelector('[data-ref="charge-bolt"]');
@@ -4247,6 +4257,31 @@
     state,
     sfx,
     getHitTargets: () => ({ islandHit, splitHit }),
+    getLiveHitRects: () => {
+      if (!islandStage) return [];
+      const sr = islandStage.getBoundingClientRect();
+      const k = sr.width / STAGE_W;
+      const out = [];
+      if (lastLiveBounds.main) {
+        const m = lastLiveBounds.main;
+        out.push({
+          x: sr.left + m.x * k,
+          y: sr.top + m.y * k,
+          w: m.w * k,
+          h: m.h * k,
+        });
+      }
+      if (lastLiveBounds.sat) {
+        const st = lastLiveBounds.sat;
+        out.push({
+          x: sr.left + st.x * k,
+          y: sr.top + st.y * k,
+          w: st.w * k,
+          h: st.h * k,
+        });
+      }
+      return out;
+    },
     applyLayoutAndRender,
     updateStatusIndicators,
     showOrUpdateHud,
@@ -4282,8 +4317,9 @@
       showOrUpdateHud({ type: 'lang' }, 1700);
     },
     setRealVolume(level, muted) {
-      state.volume = Math.max(0, Math.min(100, Number(level) || 0));
-      state.muted = Boolean(muted);
+      const pct = Math.max(0, Math.min(100, Number(level) || 0));
+      state.music.volume = pct / 100;
+      state.music.muted = Boolean(muted);
       showOrUpdateHud({ type: 'volume' }, 1800);
     },
     setRealPower(charging, percent) {

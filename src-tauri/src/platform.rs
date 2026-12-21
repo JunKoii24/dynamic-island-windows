@@ -574,8 +574,10 @@ fn find_capture_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
             }
         }
         for d in [
+            p.join("Videos").join("NVIDIA"),
             p.join("Videos").join("Screen Recordings"),
             p.join("Videos").join("Captures"),
+            p.join("Videos").join("Radeon ReLive"),
             p.join("OneDrive").join("Videos").join("Screen Recordings"),
         ] {
             if d.is_dir() {
@@ -586,28 +588,39 @@ fn find_capture_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
     (shot_dirs, rec_dirs)
 }
 
-fn list_dir_files(dirs: &[PathBuf], exts: &[&str]) -> HashMap<String, (u64, SystemTime)> {
-    let mut map = HashMap::new();
-    for dir in dirs {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
+fn scan_dir_files(dir: &Path, exts: &[&str], depth: u8, map: &mut HashMap<String, (u64, SystemTime)>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                // Scan 1 level deep so NVIDIA ShadowPlay subfolders (Videos\NVIDIA\Desktop\, Videos\NVIDIA\<Game>\) are tracked
+                if depth > 0 {
+                    scan_dir_files(&path, exts, depth - 1, map);
                 }
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if !exts.contains(&ext.as_str()) {
-                    continue;
-                }
-                if let Ok(meta) = entry.metadata() {
-                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                    map.insert(path.to_string_lossy().to_string(), (meta.len(), mtime));
-                }
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !exts.contains(&ext.as_str()) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                map.insert(path.to_string_lossy().to_string(), (meta.len(), mtime));
             }
         }
+    }
+}
+
+fn list_dir_files(dirs: &[PathBuf], exts: &[&str], max_depth: u8) -> HashMap<String, (u64, SystemTime)> {
+    let mut map = HashMap::new();
+    for dir in dirs {
+        scan_dir_files(dir, exts, max_depth, &mut map);
     }
     map
 }
@@ -618,8 +631,8 @@ fn spawn_capture_watcher(app: AppHandle) {
         let shot_exts = ["png", "jpg", "jpeg", "bmp"];
         let rec_exts = ["mp4", "mkv", "webm"];
 
-        let mut known_shots = list_dir_files(&shot_dirs, &shot_exts);
-        let mut known_recs = list_dir_files(&rec_dirs, &rec_exts);
+        let mut known_shots = list_dir_files(&shot_dirs, &shot_exts, 0);
+        let mut known_recs = list_dir_files(&rec_dirs, &rec_exts, 1);
         let mut active_rec: Option<(String, u64, u8)> = None; // (path, last_size, idle_ticks)
         let mut last_clip_seq = unsafe { GetClipboardSequenceNumber() };
         let mut last_shot_emit = SystemTime::UNIX_EPOCH;
@@ -637,7 +650,7 @@ fn spawn_capture_watcher(app: AppHandle) {
             let mut emitted_shot_this_tick = false;
 
             // Check new file in Pictures\Screenshots first (gives real filename & thumbnail)
-            let cur_shots = list_dir_files(&shot_dirs, &shot_exts);
+            let cur_shots = list_dir_files(&shot_dirs, &shot_exts, 0);
             for (path, (_size, _mtime)) in &cur_shots {
                 if !known_shots.contains_key(path) {
                     let file = build_shelf_file(path, true);
@@ -672,8 +685,8 @@ fn spawn_capture_watcher(app: AppHandle) {
             last_clip_seq = clip_seq;
             last_prtsc = prtsc_down;
 
-            // 2. Real Screen Recording detection (Windows Snipping Tool / Game Bar)
-            let cur_recs = list_dir_files(&rec_dirs, &rec_exts);
+            // 2. Real Screen Recording detection (NVIDIA ShadowPlay / Snipping Tool / Game Bar)
+            let cur_recs = list_dir_files(&rec_dirs, &rec_exts, 1);
             if let Some((ref rpath, last_size, idle_ticks)) = active_rec.clone() {
                 if let Some(&(cur_size, _)) = cur_recs.get(rpath) {
                     if cur_size > last_size {
@@ -757,17 +770,19 @@ fn spawn_hit_test_loop(window: WebviewWindow, hit_state: SharedHitState) {
                 let in_rect = guard.rects.iter().any(|r| {
                     lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h
                 });
+                // Slim bar / fullscreen peek: ONLY activate when pointer touches the very top 6px strip
                 let in_peek = guard.fullscreen_peek_zone
-                    && lx >= win_w * 0.5 - 170.0
-                    && lx <= win_w * 0.5 + 170.0
+                    && lx >= win_w * 0.5 - 66.0
+                    && lx <= win_w * 0.5 + 66.0
                     && ly >= 0.0
-                    && ly <= 18.0;
-                // Wide top drop corridor while user drags a file/item with left mouse button held
+                    && ly <= 6.0;
+                // Narrow top-edge drop trigger ONLY when dragging right up to the top 14px bezel
+                // (never blocks clicking desktop files, browser tabs, or title bars below)
                 let in_drag_zone = lbtn_down
-                    && lx >= win_w * 0.5 - 280.0
-                    && lx <= win_w * 0.5 + 280.0
+                    && lx >= win_w * 0.5 - 110.0
+                    && lx <= win_w * 0.5 + 110.0
                     && ly >= 0.0
-                    && ly <= 110.0;
+                    && ly <= 14.0;
                 in_rect || in_peek || in_drag_zone
             };
             let ignore = !inside;

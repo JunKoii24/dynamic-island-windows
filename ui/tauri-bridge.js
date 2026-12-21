@@ -16,24 +16,33 @@
     }
   } catch (_) {}
 
-  // 1. Live hit-rect sync so the transparent overlay passes clicks through outside the Island
-  const { islandHit, splitHit } = api.getHitTargets();
+  // 1. Live hit-rect sync using exact Canvas silhouette bounds (NOT clip-path element box!)
+  //    so 100% of transparent area outside the pill passes mouse clicks straight through.
+  const { islandHit } = api.getHitTargets();
   let lastSig = '';
   function syncHitRects() {
-    const rects = [];
-    if (islandHit && islandHit.style.pointerEvents !== 'none') {
-      const r = islandHit.getBoundingClientRect();
-      if (r.width > 4 && r.height > 2) {
-        rects.push({ x: r.left - 6, y: Math.max(0, r.top - 6), w: r.width + 12, h: r.height + 12 });
+    const inSlimCollapsed = Boolean(
+      (api.state.slimBar || api.state.fullscreen) &&
+      !api.state.slimHover &&
+      !api.state.fsPeek &&
+      !api.state.expanded &&
+      !api.state.alert &&
+      !api.state.dragActive &&
+      !api.state.gameMode
+    );
+    const live = api.getLiveHitRects ? api.getLiveHitRects() : [];
+    const rects = live.map((r) => {
+      if (inSlimCollapsed) {
+        return { x: Math.round(r.x), y: 0, w: Math.round(r.w), h: 6 };
       }
-    }
-    if (splitHit && splitHit.style.pointerEvents !== 'none') {
-      const r = splitHit.getBoundingClientRect();
-      if (r.width > 8 && r.height > 8) {
-        rects.push({ x: r.left - 4, y: Math.max(0, r.top - 4), w: r.width + 8, h: r.height + 8 });
-      }
-    }
-    const peek = Boolean((api.state.fullscreen || api.state.slimBar) && !api.state.gameMode);
+      return {
+        x: Math.round(r.x - 2),
+        y: Math.max(0, Math.round(r.y - 2)),
+        w: Math.round(r.w + 4),
+        h: Math.round(r.h + 4),
+      };
+    });
+    const peek = inSlimCollapsed;
     const gm = Boolean(api.state.gameMode);
     const sig = JSON.stringify([rects, peek, gm]);
     if (sig === lastSig) return;
